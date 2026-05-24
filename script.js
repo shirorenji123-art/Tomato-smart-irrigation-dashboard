@@ -1,42 +1,53 @@
 /**
  * Tomato Smart Irrigation API
  * Google Apps Script backend for:
- * - Serving the dashboard HTML (index.html)
+ * - Serving the dashboard HTML
  * - Webapp config reading + editing
- * - ESP32 config reading
+ * - ESP32 config reading + command execution
  * - Webapp data fetch (?action=getData)
  * - Config update POST (type: config_update)
  * - Command POST (type: command)
  *
  * Sheet tabs expected:
  *   Config    — setting_name | setting_value | unit | data_type | editable | description
- *   Logs_5mins — timestamp | temp | humidity | pressure | soil | rainfall | et0 | etc | nwl | decision | ...
+ *   Logs_5mins — record_id | timestamp | device_id | plot_id | crop_stage | temperature_C | humidity_percent | ...
+ *   Commands — pending_command | issued_at
  */
 
 const SHEETS = {
   CONFIG: "Config",
   LOGS:   "Logs_5mins",
+  COMMANDS: "Commands",
 };
 
 const DEFAULT_OWNER_PASSWORD = "owner123";
 const DEFAULT_ESP32_TOKEN    = "esp32demo123";
 
-// Column order in Logs_5mins (0-based). Adjust if your sheet differs.
-// A=record_id B=timestamp C=? D=? E=? F=temp G=humidity H=? I=pressure J=? K=soil L=rainfall M=et0 N=etc O=nwl P=? Q=? R=? S=trigger T=decision U=duration_sec V=? W=irrig_mm
+// Column order in Logs_5mins (0-based). Matches your header row.
 const LOG_COLS = {
-  timestamp:    1,
-  temp:         5,
-  humidity:     6,
-  pressure:     8,
-  soil:         10,
-  rainfall:     11,
-  et0:          12,
-  etc:          13,
-  nwl:          14,
-  trigger:      18,
-  decision:     19,
-  duration_sec: 20,
-  irrig_mm:     22,
+  record_id:                    0,
+  timestamp:                    1,
+  device_id:                    2,
+  plot_id:                      3,
+  crop_stage:                   4,
+  temperature_C:                5,
+  humidity_percent:             6,
+  wind_speed_kmh:               7,
+  pressure_hPa:                 8,
+  solar_radiance_Wm2:           9,
+  soil_moisture_percent:        10,
+  rainfall_mm:                  11,
+  et0_mm:                       12,
+  etc_mm:                       13,
+  net_water_loss_mm:            14,
+  previous_solid_state_mm:      15,
+  solid_state_before_irrigation_mm: 16,
+  solid_state_after_irrigation_mm:  17,
+  trigger:                      18,
+  decision:                     19,
+  irrigation_duration_sec:      20,
+  irrigation_volume_L:          21,
+  irrigation_applied_mm:        22,
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -60,7 +71,7 @@ function doGet(e) {
     // No action param → serve the dashboard UI
     if (!action) {
       return HtmlService
-        .createHtmlOutputFromFile("index")
+        .createHtmlOutputFromFile("index (1)")
         .setTitle("Tomato Smart Irrigation Dashboard")
         .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
     }
@@ -119,32 +130,31 @@ function doGet(e) {
 
 // ─────────────────────────────────────────────────────────────
 // doPost — handles config_update and command POSTs from webapp
-// Also handles legacy updateConfig action for compatibility
 // ─────────────────────────────────────────────────────────────
 function doPost(e) {
   try {
     const body   = parsePostBody(e);
-    const type   = body.type   || "";   // webapp uses "type"
-    const action = body.action || "";   // legacy uses "action"
+    const type   = body.type   || "";
+    const action = body.action || "";
 
     // ── Config update from webapp (saveConfig) ──
-    // Webapp sends: { type: "config_update", updates: [{key, value}, ...] }
     if (type === "config_update") {
-      // Convert [{key, value}] array into a flat object
       const configObj = {};
       (body.updates || []).forEach(function(u) {
         configObj[u.key] = u.value;
       });
 
-      // Map webapp keys → sheet setting_name (add more mappings if your sheet uses different names)
+      // Map webapp keys → sheet setting_name
       const keyMap = {
-        soil_threshold:     "soil_moisture_threshold_percent",
-        net_loss_threshold: "net_water_loss_threshold_mm",
-        max_irrigation_sec: "irrigation_duration_sec",
+        soil_threshold:     "soil_moisture_percent",
+        net_loss_threshold: "net_water_loss_mm",
+        max_irrigation_sec: "max_irrigation_sec",
         kc_value:           "kc_value",
         flow_rate_lpm:      "flow_rate_lpm",
         plot_area_m2:       "plot_area_m2",
         system_mode:        "system_mode",
+        manual_pump_secs:   "manual_pump_secs",
+        manual_status:      "manual_status",
       };
 
       const mappedConfig = {};
@@ -162,14 +172,30 @@ function doPost(e) {
       });
     }
 
-    // ── Command from webapp (sendCommand) ──
-    // Webapp sends: { type: "command", command: "START_PUMP"|"STOP_PUMP"|"SYNC_CONFIG" }
+    // ── Command from webapp ──
+    // { type: "command", command: "START_PUMP"|"STOP_PUMP"|"SYNC_CONFIG"|"SET_MANUAL_MODE"|"SET_AUTO_MODE" }
     if (type === "command") {
       const cmd = String(body.command || "").toUpperCase();
-      const allowed = ["START_PUMP", "STOP_PUMP", "SYNC_CONFIG"];
+      const allowed = ["START_PUMP", "STOP_PUMP", "SYNC_CONFIG", "SET_MANUAL_MODE", "SET_AUTO_MODE"];
       if (!allowed.includes(cmd)) {
         return outputResponse({ status: "error", message: "Unknown command: " + cmd });
       }
+      
+      // Handle manual/auto mode commands
+      if (cmd === "SET_MANUAL_MODE") {
+        const manualSecs = body.manual_pump_secs || 30;
+        updateConfigValues({
+          "system_mode": "MANUAL",
+          "manual_status": "ON",
+          "manual_pump_secs": Number(manualSecs),
+        });
+      } else if (cmd === "SET_AUTO_MODE") {
+        updateConfigValues({
+          "system_mode": "AUTO",
+          "manual_status": "OFF",
+        });
+      }
+      
       writeCommand(cmd);
       return outputResponse({
         status:  "ok",
@@ -178,7 +204,7 @@ function doPost(e) {
       });
     }
 
-    // ── Legacy updateConfig (owner password flow) ──
+    // ── Legacy updateConfig ──
     if (action === "updateConfig") {
       if (!isValidOwnerPassword(body.ownerPassword || "")) {
         return outputResponse({ success: false, error: "Invalid owner password" });
@@ -217,8 +243,7 @@ function getLogsPayload() {
     const last100  = dataRows.slice(-100);
 
     return last100.map(function(row) {
-      // Return as array matching LOG_COLS indices so webapp COL mapping works
-      // We pad short rows with empty strings to avoid index errors
+      // Return as array matching LOG_COLS indices
       const out = [];
       const maxCol = Math.max.apply(null, Object.values(LOG_COLS));
       for (let i = 0; i <= maxCol; i++) {
@@ -232,22 +257,19 @@ function getLogsPayload() {
       return out;
     });
   } catch (err) {
-    // If Logs tab doesn't exist yet, return empty gracefully
     return [];
   }
 }
 
 // ─────────────────────────────────────────────────────────────
 // COMMAND — writes a command cell for ESP32 to poll
-// Expects a "Commands" tab with a single cell A1 for the pending command.
-// If you use a different mechanism, adjust this function.
 // ─────────────────────────────────────────────────────────────
 function writeCommand(cmd) {
   try {
     const ss    = SpreadsheetApp.getActiveSpreadsheet();
-    let sheet   = ss.getSheetByName("Commands");
+    let sheet   = ss.getSheetByName(SHEETS.COMMANDS);
     if (!sheet) {
-      sheet = ss.insertSheet("Commands");
+      sheet = ss.insertSheet(SHEETS.COMMANDS);
       sheet.getRange("A1").setValue("pending_command");
       sheet.getRange("B1").setValue("issued_at");
     }
@@ -255,7 +277,6 @@ function writeCommand(cmd) {
     sheet.getRange("B2").setValue(new Date());
     SpreadsheetApp.flush();
   } catch (err) {
-    // Non-fatal — log it but don't break the response
     console.error("writeCommand error:", err.message);
   }
 }
@@ -355,7 +376,7 @@ function validateAndFormatValue(settingName, value, dataType) {
     const n = Number(value);
     if (isNaN(n)) throw new Error(settingName + " must be a number");
     if (settingName.includes("percent") && (n < 0 || n > 100)) throw new Error(settingName + " must be 0–100");
-    if (/duration|interval|flow_rate|threshold|kc/.test(settingName) && n < 0) throw new Error(settingName + " cannot be negative");
+    if (/duration|interval|flow_rate|threshold|kc|secs/.test(settingName) && n < 0) throw new Error(settingName + " cannot be negative");
     return n;
   }
   if (dataType === "boolean") {
@@ -369,9 +390,9 @@ function validateAndFormatValue(settingName, value, dataType) {
     if (!["AUTO","MANUAL"].includes(upper)) throw new Error("system_mode must be AUTO or MANUAL");
     return upper;
   }
-  if (settingName === "hybrid_logic_mode") {
+  if (settingName === "manual_status") {
     const upper = text.toUpperCase();
-    if (!["EITHER_TRIGGER","BOTH_REQUIRED","WEIGHTED"].includes(upper)) throw new Error("hybrid_logic_mode must be EITHER_TRIGGER, BOTH_REQUIRED, or WEIGHTED");
+    if (!["ON","OFF"].includes(upper)) throw new Error("manual_status must be ON or OFF");
     return upper;
   }
   return text;
@@ -388,7 +409,7 @@ function toBoolean(value) {
   if (value === true)  return true;
   if (value === false) return false;
   const text = String(value).trim().toUpperCase();
-  return text === "TRUE" || text === "YES" || text === "1";
+  return text === "TRUE" || text === "YES" || text === "1" || text === "ON";
 }
 
 function getHeaderMap(headerRow) {
